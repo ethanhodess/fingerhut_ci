@@ -1,0 +1,654 @@
+---
+title: "Promotion Timing and Customer Purchase Behavior"
+output: html_notebook
+---
+
+```{r, warning=FALSE}
+library(data.table)
+library(tidyverse)
+library(lubridate)
+library(ggplot2)
+library(scales)
+library(zoo)
+```
+
+## Load and clean the event data
+
+Exact duplicate rows are removed across all columns before any journey or event-count calculations. This means repeated copies of the same complete event record are counted only once.
+
+```{r}
+#full_data <- fread("export.csv")
+
+dedup_columns <- setdiff(names(full_data), "journey_steps_until_end")
+
+rows_before_deduplication <- nrow(full_data)
+
+full_data <- unique(
+  full_data,
+  by = dedup_columns
+)
+
+rows_after_deduplication <- nrow(full_data)
+
+cat("Rows before deduplication:", rows_before_deduplication, "\n")
+cat("Rows after deduplication:", rows_after_deduplication, "\n")
+cat("Duplicate rows removed:",
+    rows_before_deduplication - rows_after_deduplication, "\n")
+
+time_cutoff <- max(full_data$event_timestamp, na.rm = TRUE)
+```
+
+### 1. Construct customer journeys
+
+Identify each customer's first cart addition, first subsequent promotion, and time between them.
+
+```{r}
+journeys <- full_data[, {
+
+  cart_times <- event_timestamp[event_name == "add_to_cart"]
+  promo_times <- event_timestamp[event_name == "promotion_created"]
+  shipment_times <- event_timestamp[event_name == "order_shipped"]
+
+  has_cart <- length(cart_times) > 0
+
+  first_cart <- if (has_cart) {
+    min(cart_times)
+  } else {
+    as.POSIXct(NA_real_, origin = "1970-01-01", tz = "UTC")
+  }
+
+  eligible_promos <- if (has_cart) {
+    promo_times[promo_times > first_cart]
+  } else {
+    promo_times[0]
+  }
+
+  early_promos <- if (has_cart) {
+    promo_times[promo_times < first_cart]
+  } else {
+    promo_times[0]
+  }
+
+  has_early_promo <- length(early_promos) > 0
+  has_promo <- length(eligible_promos) > 0
+
+  first_promo <- if (has_promo) {
+    min(eligible_promos)
+  } else {
+    as.POSIXct(NA_real_, origin = "1970-01-01", tz = "UTC")
+  }
+
+  promotion_delay_minutes <- if (has_promo) {
+    as.numeric(difftime(first_promo, first_cart, units = "mins"))
+  } else {
+    NA_real_
+  }
+
+  first_shipment <- if (length(shipment_times) > 0) {
+    min(shipment_times)
+  } else {
+    as.POSIXct(NA_real_, origin = "1970-01-01", tz = "UTC")
+  }
+
+  list(
+    first_cart = first_cart,
+    first_promo = first_promo,
+    first_shipment = first_shipment,
+    has_cart = has_cart,
+    has_early_promo = has_early_promo,
+    has_promo = has_promo,
+    promotion_delay_minutes = promotion_delay_minutes,
+    last_event = max(event_timestamp, na.rm = TRUE)
+  )
+
+}, by = customer_id]
+
+saveRDS(journeys, file = "journeys.rds")
+```
+
+### 2. Define promotion timing groups
+
+- Immediate: promotion within 1 minute of first cart addition.
+- Delayed: promotion more than 15 minutes after first cart addition.
+- Exclude promotions occurring after 1 minute and at or before 15 minutes.
+- Exclude customers without a subsequent promotion.
+
+```{r}
+journeys[, treatment := fcase(
+  has_promo & promotion_delay_minutes <= 1, 1L,
+  has_promo & promotion_delay_minutes > 15, 0L,
+  default = NA_integer_
+)]
+
+journeys[, treatment_group := factor(
+  treatment,
+  levels = c(0, 1),
+  labels = c("Delayed promotion", "Immediate promotion")
+)]
+```
+
+### 3. Define the common eligibility landmark and outcome
+
+The common landmark is 15 minutes after the first cart addition.
+
+Customers who purchase before this point are excluded.
+
+The outcome is whether the customer receives a shipment during the subsequent 60 days.
+
+```{r}
+journeys[, landmark := first_cart + minutes(15)]
+
+journeys[, purchased_before_landmark := (
+  !is.na(first_shipment) &
+  first_shipment <= landmark
+)]
+
+journeys[, followup_end := landmark + days(60)]
+
+journeys[, outcome := as.integer(
+  !is.na(first_shipment) &
+  first_shipment > landmark &
+  first_shipment <= followup_end
+)]
+
+journeys[, followup_complete := time_cutoff >= followup_end]
+
+journeys[, outcome_status := fcase(
+  outcome == 1L, "successful",
+  followup_complete & outcome == 0L, "unsuccessful",
+  default = "ongoing"
+)]
+```
+
+### 4. Construct analysis population
+
+Exclude:
+- Customers without a cart addition.
+- Customers with promotions before their first cart addition.
+- Customers without a subsequent promotion.
+- Customers with promotions after 1 minute and at or before 15 minutes.
+- Customers who purchase before the landmark.
+- Customers without a complete 60-day follow-up period.
+
+```{r}
+analysis_data <- journeys[
+  has_cart == TRUE &
+  has_early_promo == FALSE &
+  !is.na(treatment) &
+  purchased_before_landmark == FALSE &
+  followup_complete == TRUE
+]
+
+analysis_data <- analysis_data[, .(
+  customer_id,
+  treatment,
+  treatment_group,
+  outcome,
+  first_cart,
+  first_promo,
+  promotion_delay_minutes,
+  landmark,
+  followup_end,
+  outcome_status
+)]
+
+# Group sizes
+analysis_data[, .N, by = treatment_group]
+```
+
+### 5. Summary statistics
+
+```{r}
+# Treatment distribution
+analysis_data[, .N, by = treatment_group]
+
+# Outcome distribution
+analysis_data[, .N, by = outcome]
+
+# Promotion delay statistics
+analysis_data[, .(
+  customers = .N,
+  mean_delay = mean(promotion_delay_minutes),
+  median_delay = median(promotion_delay_minutes),
+  sd_delay = sd(promotion_delay_minutes)
+), by = treatment_group]
+
+# Success rates by promotion timing
+group_summary <- analysis_data[, .(
+  customers = .N,
+  successful = sum(outcome),
+  unsuccessful = sum(outcome == 0),
+  success_rate = mean(outcome)
+), by = treatment_group]
+
+group_summary
+```
+
+### 6. Visualize purchase success by promotion timing
+
+```{r}
+ggplot(group_summary,
+       aes(x = treatment_group,
+           y = success_rate,
+           fill = treatment_group)) +
+  geom_col(width = 0.6) +
+  scale_y_continuous(labels = percent) +
+  labs(
+    title = "Journey Success vs Promotion Timing",
+    x = "Promotion Timing",
+    y = "Journey Success Rate"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "none")
+```
+
+### 7. Visualize customer counts
+
+```{r}
+ggplot(group_summary,
+       aes(x = treatment_group,
+           y = customers,
+           fill = treatment_group)) +
+  geom_col(width = 0.6) +
+  labs(
+    title = "Customers by Promotion Timing",
+    x = "Promotion Timing",
+    y = "Customers"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "none")
+```
+
+### 8. Level 2: Activity-adjusted comparison
+
+The activity measure is the total number of unique event records logged for each customer strictly before their first subsequent promotion. It includes all event types and is not limited to cart additions.
+
+The raw event data was deduplicated across all columns at the beginning of the notebook. The event count is calculated using the deduplicated data, and events at the exact promotion timestamp are not counted as pre-promotion events.
+
+```{r}
+# Keep one row per unique customer-event record after global deduplication.
+# Count all event types strictly before the customer's first promotion.
+events_before_promo <- full_data[
+  ,
+  .(customer_id, event_timestamp)
+]
+
+events_before_promo <- merge(
+  events_before_promo,
+  journeys[, .(customer_id, first_promo)],
+  by = "customer_id"
+)
+
+activity <- events_before_promo[
+  !is.na(first_promo) &
+  event_timestamp < first_promo,
+  .(events_before_promo = .N),
+  by = customer_id
+]
+
+# Add the event count to the analysis population.
+analysis_data <- merge(
+  analysis_data,
+  activity,
+  by = "customer_id",
+  all.x = TRUE
+)
+
+# Customers with no logged events before promotion receive a count of zero.
+analysis_data[
+  is.na(events_before_promo),
+  events_before_promo := 0L
+]
+
+# Inspect the count distribution by promotion timing.
+activity_summary <- analysis_data[, .(
+  customers = .N,
+  mean_events = mean(events_before_promo),
+  median_events = median(events_before_promo),
+  sd_events = sd(events_before_promo),
+  min_events = min(events_before_promo),
+  max_events = max(events_before_promo)
+), by = treatment_group]
+
+activity_summary
+
+# Binary activity category: 0-1 events versus 2 or more events.
+analysis_data[, activity_level := fifelse(
+  events_before_promo <= 10,
+  "Low activity (0-10)",
+  "High activity (11+)"
+)]
+
+analysis_data[, activity_level := factor(
+  activity_level,
+  levels = c("Low activity (0-10)", "High activity (11+)")
+)]
+
+# Check the number of customers in each stratum.
+analysis_data[, .N, by = .(activity_level, treatment_group)]
+
+# Compare success rates within activity categories.
+stratified_results <- analysis_data[, .(
+  customers = .N,
+  success_rate = mean(outcome)
+), by = .(activity_level, treatment_group)]
+
+stratified_results
+```
+
+Standardize both groups to the overall activity distribution.
+
+```{r}
+activity_distribution <- analysis_data[, .(
+  population_share = .N / nrow(analysis_data)
+), by = activity_level]
+
+adjustment_data <- merge(
+  stratified_results,
+  activity_distribution,
+  by = "activity_level"
+)
+
+adjusted_results <- adjustment_data[, .(
+  adjusted_success_rate = sum(
+    success_rate * population_share
+  )
+), by = treatment_group]
+
+adjusted_results
+
+immediate_rate <- adjusted_results[
+  treatment_group == "Immediate promotion",
+  adjusted_success_rate
+]
+
+delayed_rate <- adjusted_results[
+  treatment_group == "Delayed promotion",
+  adjusted_success_rate
+]
+
+level2_estimate <- immediate_rate - delayed_rate
+
+cat(
+  "Activity-adjusted difference:",
+  round(level2_estimate * 100, 2),
+  "percentage points\n"
+)
+```
+
+### 9. Level 3: Exploratory ATT-style comparison
+
+The target is an ATT-style comparison: among customers who received an immediate promotion, compare their observed success rate with the success rate of delayed-promotion customers in the same activity category.
+
+This is an exploratory adjustment, not a fully identified causal ATT. The event count is measured before promotion, but delayed-promotion customers have a longer interval in which to accumulate events. Therefore, the count may partly reflect the waiting time that defines the treatment group.
+
+```{r}
+# Immediate-promotion customers
+treated_summary <- analysis_data[
+  treatment == 1,
+  .(
+    treated_customers = .N,
+    treated_success_rate = mean(outcome)
+  ),
+  by = activity_level
+]
+
+# Delayed-promotion customers
+control_summary <- analysis_data[
+  treatment == 0,
+  .(
+    control_customers = .N,
+    control_success_rate = mean(outcome)
+  ),
+  by = activity_level
+]
+
+# Match by activity level
+att_data <- merge(
+  treated_summary,
+  control_summary,
+  by = "activity_level",
+  all.x = TRUE
+)
+
+# Weight according to the activity distribution
+# among immediate-promotion customers
+att_data[, treated_share :=
+  treated_customers / sum(treated_customers)
+]
+
+# Calculate stratum-specific contributions
+att_data[, att_contribution :=
+  (treated_success_rate - control_success_rate) * treated_share
+]
+
+att_data[order(activity_level)]
+
+# Calculate overall ATT-style contrast
+att_observed <- sum(
+  att_data$treated_success_rate * att_data$treated_share
+)
+
+att_counterfactual <- sum(
+  att_data$control_success_rate * att_data$treated_share
+)
+
+att_estimate <- att_observed - att_counterfactual
+
+cat(
+  "Observed success rate among immediate-promotion customers:",
+  round(att_observed * 100, 2), "%\n"
+)
+
+cat(
+  "Comparison success rate under delayed promotion:",
+  round(att_counterfactual * 100, 2), "%\n"
+)
+
+cat(
+  "ATT-style difference (immediate vs delayed):",
+  round(att_estimate * 100, 2),
+  "percentage points\n"
+)
+```
+
+### 10. Compare activity distributions and unadjusted/adjusted results
+
+```{r}
+# ATE weights: share of the entire analysis population
+ate_weights <- analysis_data[, .(
+  ate_weight = .N / nrow(analysis_data)
+), by = activity_level]
+
+# ATT weights: share of all immediate-promotion customers
+n_treated <- analysis_data[treatment == 1, .N]
+
+att_weights <- analysis_data[treatment == 1, .(
+  att_weight = .N / n_treated
+), by = activity_level]
+
+# Compare the weighting distributions
+weight_comparison <- merge(
+  ate_weights,
+  att_weights,
+  by = "activity_level"
+)
+
+weight_comparison
+
+# Success rates by activity and treatment
+dcast(
+  stratified_results,
+  activity_level ~ treatment_group,
+  value.var = "success_rate"
+)
+
+# Activity distribution by treatment group
+analysis_data[, .(
+  customers = .N,
+  proportion = .N / sum(.N)
+), by = .(treatment_group, activity_level)]
+
+# Unadjusted rates
+analysis_data[, .(
+  success_rate = mean(outcome)
+), by = treatment_group]
+
+# Adjusted rates
+adjusted_results
+```
+
+```{r}
+analysis_data[
+  ,
+  .(customers = .N),
+  by = events_before_promo
+][order(events_before_promo)]
+
+
+ggplot(analysis_data, aes(x = events_before_promo)) +
+  geom_histogram(binwidth = 1) +
+  labs(
+    title = "Distribution of Events Before First Promotion",
+    x = "Number of events",
+    y = "Number of customers"
+  ) +
+  theme_minimal()
+```
+
+
+
+```{r}
+activity_distribution <- analysis_data[
+  ,
+  .(customers = .N),
+  by = .(treatment_group, activity_level)
+]
+
+activity_distribution[
+  ,
+  proportion := customers / sum(customers),
+  by = treatment_group
+]
+
+ggplot(
+  activity_distribution,
+  aes(
+    x = treatment_group,
+    y = proportion,
+    fill = activity_level
+  )
+) +
+  geom_col(width = 0.65) +
+  geom_text(
+    aes(label = percent(proportion, accuracy = 0.1)),
+    position = position_stack(vjust = 0.5),
+    color = "white",
+    size = 4
+  ) +
+  scale_y_continuous(labels = percent) +
+  labs(
+    title = "Customer Activity Distribution by Promotion Timing",
+    x = "Promotion timing",
+    y = "Percentage of customers",
+    fill = "Activity level"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+
+
+
+
+
+```{r}
+
+# Immediate-promotion customers
+treated_summary <- analysis_data[
+  treatment == 1,
+  .(
+    treated_customers = .N,
+    treated_success_rate = mean(outcome)
+  ),
+  by = activity_level
+]
+
+# Delayed-promotion customers
+control_summary <- analysis_data[
+  treatment == 0,
+  .(
+    control_customers = .N,
+    control_success_rate = mean(outcome)
+  ),
+  by = activity_level
+]
+
+# Match by activity level
+atu_data <- merge(
+  treated_summary,
+  control_summary,
+  by = "activity_level",
+  all.y = TRUE
+)
+
+# Weight according to the activity distribution
+# among delayed-promotion customers
+atu_data[, control_share :=
+  control_customers / sum(control_customers)
+]
+
+# Calculate stratum-specific contributions
+atu_data[, atu_contribution :=
+  (treated_success_rate - control_success_rate) * control_share
+]
+
+atu_data[order(activity_level)]
+
+# Calculate overall ATU-style contrast
+atu_observed <- sum(
+  atu_data$control_success_rate * atu_data$control_share
+)
+
+atu_counterfactual <- sum(
+  atu_data$treated_success_rate * atu_data$control_share
+)
+
+atu_estimate <- atu_counterfactual - atu_observed
+
+cat(
+  "Observed success rate among delayed-promotion customers:",
+  round(atu_observed * 100, 2), "%\n"
+)
+
+cat(
+  "Counterfactual success rate under immediate promotion:",
+  round(atu_counterfactual * 100, 2), "%\n"
+)
+
+cat(
+  "ATU-style difference (immediate vs delayed):",
+  round(atu_estimate * 100, 2),
+  "percentage points\n"
+)
+
+
+
+
+
+```
+
+
+
+
+```{r}
+```
+
+
+
+
+
+
+
+
+
+
